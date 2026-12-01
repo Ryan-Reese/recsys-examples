@@ -15,9 +15,9 @@
 import sys
 from typing import Dict, List, Optional, Tuple, Union
 
-import commons.datasets as datasets
 import torch  # pylint: disable-unused-import
 import torch.distributed as dist
+from commons import datasets
 from commons.modules.embedding import ShardedEmbeddingConfig
 from commons.optimizer import OptimizerParam
 from configs import (
@@ -33,6 +33,7 @@ from utils import (
     DatasetArgs,
     DynamicEmbeddingArgs,
     EmbeddingArgs,
+    MixedPrecisionArgs,
     NetworkArgs,
     OptimizerArgs,
     TensorModelParallelArgs,
@@ -51,8 +52,11 @@ def get_embedding_vector_storage_multiplier(optimizer_type: str) -> int:
 
 
 def create_hstu_config(
-    network_args: NetworkArgs, tensor_model_parallel_args: TensorModelParallelArgs
+    network_args: NetworkArgs,
+    tensor_model_parallel_args: TensorModelParallelArgs,
+    mixed_precision_args: MixedPrecisionArgs | None = None,
 ):
+    """Build the HSTU configuration from training and precision arguments."""
     dtype = None
     if network_args.dtype_str == "bfloat16":
         dtype = torch.bfloat16
@@ -89,6 +93,15 @@ def create_hstu_config(
         )
     else:
         hstu_preprocessing_config = None
+    attention_quant_mode, up_projection_precision, down_projection_precision = (
+        (-1, None, None)
+        if mixed_precision_args is None
+        else (
+            mixed_precision_args.attention_quant_mode,
+            mixed_precision_args.up_projection_precision,
+            mixed_precision_args.down_projection_precision,
+        )
+    )
     return get_hstu_config(
         hidden_size=network_args.hidden_size,
         kv_channels=network_args.kv_channels,
@@ -107,6 +120,9 @@ def create_hstu_config(
         recompute_input_silu=network_args.recompute_input_silu,
         scaling_seqlen=network_args.scaling_seqlen,
         disable_contextual_mask=network_args.disable_contextual_mask,
+        attention_quant_mode=attention_quant_mode,
+        up_projection_precision=up_projection_precision,
+        down_projection_precision=down_projection_precision,
     )
 
 
@@ -120,6 +136,8 @@ def get_data_loader(
         "ranking",
         "retrieval",
     ], f"task type should be ranking or retrieval not {task_type}"
+    train_num_workers = 0
+    prefetch_factor = None
     if isinstance(dataset_args, BenchmarkDatasetArgs):
         from commons.datasets.hstu_batch import FeatureConfig
 
@@ -167,6 +185,8 @@ def get_data_loader(
         )
     else:
         assert isinstance(dataset_args, DatasetArgs)
+        train_num_workers = dataset_args.train_num_workers
+        prefetch_factor = dataset_args.prefetch_factor
         (
             train_dataset,
             test_dataset,
@@ -183,7 +203,11 @@ def get_data_loader(
             random_seed=trainer_args.seed,
             eval_batch_size=trainer_args.eval_batch_size,
         )
-    return datasets.get_data_loader(train_dataset), datasets.get_data_loader(test_dataset)  # type: ignore[attr-defined]
+    return datasets.get_data_loader(
+        train_dataset,
+        num_workers=train_num_workers,
+        prefetch_factor=prefetch_factor,
+    ), datasets.get_data_loader(test_dataset)
 
 
 def get_feature_to_max_seqlen(
@@ -383,7 +407,7 @@ def get_dataset_and_embedding_args(
 ]:
     try:
         dataset_args = DatasetArgs()  # type: ignore[call-arg]
-    except:
+    except TypeError:
         benchmark_dataset_args = BenchmarkDatasetArgs()  # type: ignore[call-arg]
         return benchmark_dataset_args, benchmark_dataset_args.embedding_args
     assert isinstance(dataset_args, DatasetArgs)

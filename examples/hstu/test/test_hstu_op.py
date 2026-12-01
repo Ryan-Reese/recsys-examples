@@ -710,3 +710,133 @@ def test_fused_hstu_op(
         # torch.testing.assert_close(grad_ref, grad_fused)
     # torch.testing.assert_close(ref_input.grad, input.grad)
     assert_hstu_close(input.grad, ref_input.grad, fp32_ref_input.grad, fwd=False)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="FP8 fused HSTU training requires Hopper",
+)
+@pytest.mark.parametrize("mode", [-1, 1])
+def test_fused_hstu_op_fp8(monkeypatch, mode):
+    from modules.fused_hstu_layer import FusedHSTULayer
+    from ops import fused_hstu_op as fused_ops
+    from torch.nn import functional as F
+
+    dtype = torch.bfloat16
+    hidden = 256
+    config = dict(
+        hidden_size=hidden,
+        kv_channels=64,
+        num_attention_heads=4,
+        num_layers=1,
+        dtype=dtype,
+        is_inference=True,
+        hidden_dropout=0,
+        recompute_input_layernorm=True,
+        recompute_input_silu=True,
+    )
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.manual_seed(1234)
+        baseline = FusedHSTULayer(get_hstu_config(**config)).to("cuda", dtype)
+        fp8 = FusedHSTULayer(
+            get_hstu_config(
+                **config,
+                attention_quant_mode=mode,
+                up_projection_precision="fp8",
+                down_projection_precision="fp8",
+            )
+        ).to("cuda", dtype)
+        fp8.load_state_dict(baseline.state_dict(), strict=True)
+        # Keep an empty span and align mode 1's transposed FP8 loads.
+        lengths = (32, 0, 80, 144, 208) if mode == 1 else (23, 0, 65, 129, 201)
+        lengths = torch.tensor(lengths, device="cuda", dtype=torch.int32)
+        jd = JaggedData.random(lengths, hidden, device="cuda", dtype=dtype)
+        grad = torch.randn_like(jd.values)
+
+    def run(layer, packed, downstream):
+        values = packed.values.detach().clone().requires_grad_()
+        output = layer(packed.copy_others_but_set_values(values)).values
+        gradients = torch.autograd.grad(
+            output, (values, *layer.parameters()), downstream
+        )
+        return output, *gradients
+
+    expected = run(baseline, jd, grad)
+    gemms = []
+    scaled_mm = F.scaled_mm
+    scaled_addmm = getattr(F, "scaled_addmm", None)
+
+    def record_rowwise_gemm(a, b, recipe_a, recipe_b):
+        assert a.dtype == b.dtype == torch.float8_e4m3fn
+        assert recipe_a == recipe_b == F.ScalingType.RowWise
+        assert a.size(0) == jd.values.size(0)
+        gemms.append(b.size(1))
+
+    def capture_scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs):
+        record_rowwise_gemm(a, b, recipe_a, recipe_b)
+        return scaled_mm(a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_mm", capture_scaled_mm)
+    if scaled_addmm is not None:
+
+        def capture_scaled_addmm(
+            residual, a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs
+        ):
+            result = scaled_addmm(
+                residual, a, b, scale_a, recipe_a, scale_b, recipe_b, **kwargs
+            )
+            record_rowwise_gemm(a, b, recipe_a, recipe_b)
+            return result
+
+        monkeypatch.setattr(F, "scaled_addmm", capture_scaled_addmm)
+    attention = []
+    for direction, q_index in (("fwd", 0), ("bwd", 2)):
+        name = f"hstu_varlen_{direction}_90"
+        kernel = getattr(torch.ops.fbgemm, name)
+
+        def capture_attention(*args, kernel=kernel, q_index=q_index, **kwargs):
+            if q_index == 2 and args[2].numel():
+                assert torch.equal(args[7], jd.seqlen_offsets)
+            quant_mode = (
+                args[18]
+                if q_index == 0 and len(args) > 18
+                else kwargs.get("quant_mode", -1)
+            )
+            attention.append((args[q_index].dtype, quant_mode))
+            return kernel(*args, **kwargs)
+
+        monkeypatch.setattr(torch.ops.fbgemm, name, capture_attention)
+
+    actual = run(fp8, jd, grad)
+    assert attention == [
+        (torch.float8_e4m3fn if mode >= 0 else dtype, mode),
+        (dtype, -1),
+    ]
+    assert gemms == [4 * hidden, hidden]
+    if mode == -1:
+        monkeypatch.setattr(fused_ops, "allocate_fp8_activation", lambda x: None)
+        with torch.no_grad():
+            standalone = fp8(jd).values
+        torch.testing.assert_close(actual[0], standalone, rtol=0.01, atol=0.01)
+    for result, reference in zip(actual, expected, strict=True):
+        assert result.dtype == dtype
+        assert torch.isfinite(result).all()
+        error = (result.float() - reference.float()).norm()
+        assert error < 0.18 * reference.float().norm().clamp_min(1e-6)
+
+    if mode == 1:
+        jd.seqlen_offsets[1:3] += 1
+        with pytest.raises(ValueError, match="mode 1 requires .* multiples of 16"):
+            fp8(jd)
+
+        attention.clear()
+        gemms.clear()
+        empty = JaggedData.random(
+            torch.zeros_like(lengths), hidden, device="cuda", dtype=dtype
+        )
+        empty.max_seqlen = jd.max_seqlen
+        output, *gradients = run(fp8, empty, grad[:0])
+        assert output.shape == (0, hidden)
+        assert all(torch.count_nonzero(g) == 0 for g in gradients)
+        assert not gemms
+        assert all(call == (dtype, -1) for call in attention)
