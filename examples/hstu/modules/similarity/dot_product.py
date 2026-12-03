@@ -27,7 +27,6 @@
 # limitations under the License.
 
 import torch
-from torch.autograd.function import once_differentiable
 
 
 class _BatchedDotProduct(torch.autograd.Function):
@@ -62,7 +61,7 @@ class _BatchedDotProduct(torch.autograd.Function):
 
 
 class _IndexedBatchedDotProduct(torch.autograd.Function):
-    """Gather sampled items and accumulate their FP32 gradient in feature tiles."""
+    """Gather sampled items and accumulate their gradients in the FP32 candidate table."""
 
     @staticmethod
     @torch.amp.custom_fwd(device_type="cuda")
@@ -79,7 +78,6 @@ class _IndexedBatchedDotProduct(torch.autograd.Function):
 
     @staticmethod
     @torch.amp.custom_bwd(device_type="cuda")
-    @once_differentiable
     def backward(
         ctx, grad_output: torch.Tensor
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, None]:
@@ -90,14 +88,11 @@ class _IndexedBatchedDotProduct(torch.autograd.Function):
             grad_candidate_embeddings = torch.zeros_like(
                 candidate_embeddings, memory_format=torch.contiguous_format
             )
-            # Each tile reduces every sampled index in the original order.
-            for start in range(0, candidate_embeddings.size(1), 128):
-                cols = slice(start, start + 128)
-                grad_candidate_embeddings[:, cols].index_put_(
-                    (indices,),
-                    grad_output * input_embeddings[:, None, cols],
-                    accumulate=True,
-                )
+            grad_candidate_embeddings.index_put_(
+                (indices,),
+                grad_output * input_embeddings.unsqueeze(1),
+                accumulate=True,
+            )
         if ctx.needs_input_grad[1]:
             grad_input = torch.bmm(items.transpose(1, 2), grad_output).squeeze(2)
         return grad_candidate_embeddings, grad_input, None
